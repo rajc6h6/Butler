@@ -1,14 +1,12 @@
-import logfire
-from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse
-
-from src.config import settings
-from src.db import get_db
-from src.graph import run_butler
+from fastapi import FastAPI, Request, HTTPException, Header
 from src.webhook import handle_linq_webhook
+from src.graph import run_butler
+from src.db import get_db
+import logfire
 
 app = FastAPI(title="AI Butler")
-logfire.configure()
+import os
+logfire.configure(send_to_logfire='never' if not os.getenv('LOGFIRE_TOKEN') else 'if-token-present')
 logfire.instrument_fastapi(app)
 
 DEFAULT_HOUSEHOLD_ID = "household_demo"
@@ -27,16 +25,6 @@ async def linq_webhook(request: Request,
     finally:
         await conn.close()
     return {"status": "ok", "message": result}
-
-@app.get("/pay", response_class=HTMLResponse)
-async def serve_payment_page(session_id: str):
-    """Serve the minimal HTML page that mounts the Prava checkout SDK."""
-    with open("src/templates/pay.html", "r", encoding="utf-8") as f:  # noqa: ASYNC230
-        html = f.read()
-    # Inject the publishable key dynamically
-    prava_key = settings.prava_api_key
-    key_script = f"<script>window.PRAVA_PUBLISHABLE_KEY = '{prava_key}';</script>"
-    return html.replace("<head>", f"<head>{key_script}")
 
 @app.get("/health")
 async def health():
