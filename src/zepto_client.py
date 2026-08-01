@@ -97,7 +97,7 @@ async def zepto_add_to_cart(sku_id: str, qty: int) -> None:
     await _mcp_call("update_cart", {"productVariantId": sku_id, "quantity": qty})
 
 
-async def zepto_place_order(network_token: str, dynamic_cvv: str) -> str:  # noqa: ARG001
+async def zepto_place_order(network_token: str, dynamic_cvv: str) -> str:
     """Place the Zepto order.
 
     Real tool name on server: ``create_order`` (COD) or
