@@ -9,7 +9,10 @@ from src.config import settings
 @pytest.fixture
 async def test_db():
     try:
-        conn = await asyncpg.connect(settings.database_url)
+        # asyncpg requires plain postgresql:// — strip the SQLAlchemy +asyncpg prefix
+        dsn = settings.database_url.replace("postgresql+asyncpg://", "postgresql://")
+        conn = await asyncpg.connect(dsn)
+
         await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
         await conn.execute("DROP TABLE IF EXISTS orders CASCADE")
         await conn.execute("DROP TABLE IF EXISTS household_preferences CASCADE")
