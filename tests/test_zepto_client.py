@@ -11,25 +11,17 @@ import pytest
 
 @pytest.mark.asyncio
 async def test_search_returns_list():
-    """zepto_search_products must return the list from _mcp_call."""
-    mock_result = [
-        {
-            "sku_id": "Z1",
-            "name": "Amul Milk",
-            "brand": "Amul",
-            "size": "500ml",
-            "unit_price_inr": 28.0,
-        }
-    ]
+    """zepto_search_products must wrap the raw MCP text in {"raw_text": ...}."""
+    mock_text = "1. Amul Toned Milk 500ml \u20b928\n2. Mother Dairy Full Cream 500ml \u20b932"
     with patch(
         "src.zepto_client._mcp_call",
-        new=AsyncMock(return_value=mock_result),
+        new=AsyncMock(return_value=mock_text),
     ):
         from src.zepto_client import zepto_search_products
 
         results = await zepto_search_products("milk")
-    assert results[0]["sku_id"] == "Z1"
-    assert results[0]["name"] == "Amul Milk"
+    assert len(results) == 1
+    assert results[0]["raw_text"] == mock_text
 
 
 @pytest.mark.asyncio
@@ -47,23 +39,26 @@ async def test_search_returns_empty_list_on_none():
 
 @pytest.mark.asyncio
 async def test_place_order_returns_order_id():
-    """zepto_place_order must return the order_id string."""
+    """zepto_place_order must return the raw response string from _mcp_call."""
+    raw_response = "Order placed successfully! Order ID: ZO123, arriving in ~12 min."
     with patch(
         "src.zepto_client._mcp_call",
-        new=AsyncMock(return_value={"order_id": "ZO123"}),
+        new=AsyncMock(return_value=raw_response),
     ):
         from src.zepto_client import zepto_place_order
 
-        order_id = await zepto_place_order("token123", "cvv123")
-    assert order_id == "ZO123"
+        result = await zepto_place_order("token123", "cvv123")
+    # zepto_place_order returns the raw text; graph.py extracts order_id
+    assert result == raw_response
 
 
 @pytest.mark.asyncio
 async def test_add_to_cart_calls_mcp():
-    """zepto_add_to_cart must invoke _mcp_call with correct tool name."""
+    """zepto_add_to_cart must invoke _mcp_call with the real server tool name."""
     mock_call = AsyncMock(return_value=None)
     with patch("src.zepto_client._mcp_call", new=mock_call):
         from src.zepto_client import zepto_add_to_cart
 
         await zepto_add_to_cart("SKU_ABC", 3)
-    mock_call.assert_called_once_with("add_to_cart", {"sku_id": "SKU_ABC", "quantity": 3})
+    # Real tool name is update_cart (not add_to_cart); productVariantId is the SKU key.
+    mock_call.assert_called_once_with("update_cart", {"productVariantId": "SKU_ABC", "quantity": 3})
