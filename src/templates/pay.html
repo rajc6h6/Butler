@@ -1,0 +1,31 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+    <title>Approve Order — AI Butler</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <script type="module">
+        import { PravaSDK } from 'https://unpkg.com/@prava-sdk/core@latest/dist/index.js';
+
+        const urlParams = new URLSearchParams(window.location.search);
+        const sessionId = urlParams.get('session_id');
+
+        if (sessionId) {
+            // publishableKey injected dynamically by src/server.py
+            const prava = new PravaSDK({ publishableKey: window.PRAVA_PUBLISHABLE_KEY });
+            const checkout = prava.checkout({ sessionId });
+            checkout.mount('#prava-checkout-container');
+        } else {
+            document.getElementById('error').innerText = 'Missing session ID';
+        }
+    </script>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 20px; }
+        #prava-checkout-container { max-width: 400px; margin: 0 auto; }
+        #error { color: red; font-weight: bold; }
+    </style>
+</head>
+<body>
+    <div id="error"></div>
+    <div id="prava-checkout-container"></div>
+</body>
+</html>
