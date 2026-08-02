@@ -1,24 +1,23 @@
 import logfire
 
-from src.models import ParsedList
+from src.models import ResolvedCart
 from src.webhook import send_linq_message
 
-_AFFIRMATIVES = {"y", "yes", "haan", "ok", "proceed", "confirm", "ha", "han", "theek hai"}
-
-
-def format_parsed_list(parsed: ParsedList) -> str:
-    lines = ["I read:"]
-    for item in parsed.items:
-        lines.append(f"  * {item.qty} {item.unit} {item.raw_name}")
-    lines.append("\nReply Y to proceed, or correct any item.")
+def format_resolved_cart(cart: ResolvedCart, address: str | None) -> str:
+    lines = []
+    for item in cart.items:
+        lines.append(f"{item.qty}x {item.brand} {item.name} — Rs {item.unit_price_inr * item.qty}")
+    if address:
+        lines.append(f"Delivering to: {address}")
+    lines.append("\nReply Y to confirm, or tell me what to change (different brand, different address, quantity, etc.)")
     return "\n".join(lines)
 
 
-async def send_confirmation_request(parsed: ParsedList, to: str, session_id: str) -> str:
+async def send_confirmation_request(cart: ResolvedCart, address: str | None, to: str, session_id: str) -> str:
     with logfire.span("node.confirm.send", session_id=session_id):
-        msg = format_parsed_list(parsed)
+        msg = format_resolved_cart(cart, address)
         await send_linq_message(to, msg)
-        logfire.info("confirmation sent", to=to, item_count=len(parsed.items))
+        logfire.info("confirmation sent", to=to, item_count=len(cart.items))
         return msg
 
 

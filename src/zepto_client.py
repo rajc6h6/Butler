@@ -86,6 +86,18 @@ async def zepto_search_products(query: str) -> list[dict]:
     return [{"raw_text": text}] if text else []
 
 
+async def zepto_list_saved_addresses() -> str:
+    """List saved addresses on the Zepto account."""
+    text = await _mcp_call("list_saved_addresses", {})
+    return text or ""
+
+
+async def zepto_select_saved_address(address_id: str) -> str:
+    """Select a saved address by ID."""
+    text = await _mcp_call("select_saved_address", {"userAddressId": address_id})
+    return text or ""
+
+
 async def zepto_add_to_cart(sku_id: str, qty: int) -> None:
     """Add / update a SKU in the Zepto cart.
 
@@ -97,24 +109,20 @@ async def zepto_add_to_cart(sku_id: str, qty: int) -> None:
     await _mcp_call("update_cart", {"productVariantId": sku_id, "quantity": qty})
 
 
-async def zepto_place_order(network_token: str, dynamic_cvv: str) -> str:
-    """Place the Zepto order.
+async def zepto_place_order() -> str:
+    """Place the Zepto order and return the payment link URL.
 
-    Real tool name on server: ``create_order`` (COD) or
-    ``create_online_payment_order`` (online payment via Prava network token).
-
-    The Prava integration uses ``create_online_payment_order``; the
-    network_token and dynamic_cvv are passed as payment context.
-
-    Returns the Zepto order_id string extracted from the response text.
+    Real tool name on server: ``create_online_payment_order``.
+    
+    This calls the MCP to confirm the order and generate an online payment link,
+    which can then be automated with Playwright.
 
     CAUTION: This triggers a REAL, FULFILLED, PAID order.
     Only call when DRY_RUN is confirmed False and payment is pre-approved.
     """
     result = await _mcp_call(
         "create_online_payment_order",
-        {"network_token": network_token, "cvv": dynamic_cvv},
+        {"confirmOrder": True},
     )
-    # The response is human-readable text containing the order ID.
-    # graph.py's PAYMENT node must extract the order_id from `result`.
+    # The response is human-readable text containing the payment link and/or order ID.
     return result or ""

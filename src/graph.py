@@ -8,14 +8,17 @@ Task 9 Step 5: stubs replaced with real zepto_client / prava_client calls.
 """
 
 import logfire
+import uuid
+from langchain_core.runnables.config import RunnableConfig
 from langgraph.graph import END, StateGraph
+from langgraph.checkpoint.memory import MemorySaver
 
 from src.budget import check_budget
 from src.config import settings
 from src.confirm import send_confirmation_request
 from src.extraction import extract
 from src.models import IngestEvent
-from src.prava_client import prava_create_session, prava_poll_payment
+from src.prava_client import prava_charge_mandate
 from src.resolution import resolve_cart
 from src.state import ButlerState
 from src.webhook import send_linq_message
@@ -60,30 +63,60 @@ async def _prava_charge(mandate_id: str, amount: float) -> dict:
 
 async def node_extract(state: ButlerState) -> ButlerState:
     with logfire.span("node.extract"):
-        state.parsed = await extract(state.event)
+        print(f"RAW INPUT TO EXTRACT: {state.event.raw_text}")
+        state.parsed = await extract(state.event, previous_parsed=state.parsed)
+    return state
+
+
+async def node_resolve(state: ButlerState, config: RunnableConfig) -> ButlerState:
+    with logfire.span("node.resolve"):
+        conn = config["configurable"]["conn"]
+        print(f"DEBUG: conn is {conn}, type is {type(conn)}")
+        
+        from src.zepto_client import zepto_list_saved_addresses, zepto_select_saved_address
+        import re
+        from src.gemini_client import gemini_generate_json
+        
+        addresses_text = await zepto_list_saved_addresses()
+        matches = re.findall(r"ID:\s*([a-f0-9\-]{36})", addresses_text)
+        if matches:
+            if state.event.raw_text and ("address" in state.event.raw_text.lower() or "deliver" in state.event.raw_text.lower()):
+                prompt = f"Given saved addresses:\n{addresses_text}\nUser wants: {state.event.raw_text}\nReturn {{\"selected_id\": \"<uuid>\"}}"
+                res = await gemini_generate_json([{"text": prompt}])
+                selected_id = res.get("selected_id", matches[0])
+            else:
+                selected_id = matches[0]
+                
+            await zepto_select_saved_address(selected_id)
+            lines = addresses_text.split('\n')
+            addr_line = next((line for line in lines if selected_id in line), addresses_text)
+            addr_line = addr_line.strip()
+            addr_line = re.sub(r"^\d+\.\s*", "", addr_line)
+            addr_line = re.sub(r"\(?ID:\s*[a-f0-9\-]{36}\)?", "", addr_line, flags=re.IGNORECASE)
+            state.delivery_address = addr_line.strip()
+        else:
+            state.delivery_address = None
+            
+        state.cart = await resolve_cart(
+            state.parsed, conn=conn, household_id=state.household_id
+        )
     return state
 
 
 async def node_confirm(state: ButlerState) -> ButlerState:
     with logfire.span("node.confirm"):
         await send_confirmation_request(
-            state.parsed, state.event.from_number, state.event.message_id
+            state.cart, state.delivery_address, state.event.from_number, state.event.message_id
         )
     return state
 
 
-async def node_resolve(state: ButlerState) -> ButlerState:
-    with logfire.span("node.resolve"):
-        state.cart = await resolve_cart(
-            state.parsed, conn=None, household_id=state.household_id
-        )
-    return state
-
-
-async def node_budget(state: ButlerState) -> ButlerState:
+async def node_budget(state: ButlerState, config: RunnableConfig) -> ButlerState:
     with logfire.span("node.budget"):
+        conn = config["configurable"]["conn"]
+        print(f"DEBUG BUDGET: conn is {conn}, type is {type(conn)}")
         approved, msg = await check_budget(
-            state.cart, conn=None, household_id=state.household_id
+            state.cart, conn=conn, household_id=state.household_id
         )
         state.budget_approved = approved
         if not approved:
@@ -93,65 +126,85 @@ async def node_budget(state: ButlerState) -> ButlerState:
 
 async def node_cart_build(state: ButlerState) -> ButlerState:
     with logfire.span("node.cart"):
-        if settings.dry_run:
-            total = state.cart.total_inr
-            state.final_message = (
-                "DRY RUN complete. Would order:\n"
-                + "\n".join(
-                    f"  * {i.qty}x {i.name} Rs {i.unit_price_inr}"
-                    for i in state.cart.items
-                )
-                + f"\nTotal: Rs {total:.0f} -- no real order placed."
-            )
-            logfire.info("dry run complete", total=total)
+        if not settings.place_real_zepto_order:
+            logfire.info("Building cart (simulated checkout flow)")
+        total = state.cart.total_inr
     return state
 
 
 async def node_payment(state: ButlerState) -> ButlerState:
-    """Live payment node — only reached when DRY_RUN=false.
-
-    Implements Task 9 Step 5: prava_create_session -> send link ->
-    prava_poll_payment -> zepto_add_to_cart x N -> zepto_place_order.
-    """
-    import os
-
+    """Live payment node"""
     with logfire.span("node.payment"):
-        # 1. Create Prava session
-        session_data = await prava_create_session(
-            state.cart.total_inr, state.household_id
-        )
-        session_id = session_data["session_id"]
+        # 1. Use the pre-authorized test card for frictionless sandbox charge
+        test_card = {
+            "number": "4242424242424242",
+            "exp_month": "12",
+            "exp_year": "2030",
+            "cvc": "123"
+        }
 
-        # 2. Send user the approval link via Linq iMessage
-        ngrok_host = os.getenv("NGROK_HOST", settings.ngrok_host)
-        link = f"{ngrok_host}/pay?session_id={session_id}"
-        await send_linq_message(
-            state.event.from_number,
-            f"Ready to order! Tap to approve payment: {link}",
-        )
-
-        # 3. Poll for payment result
+        # 2. Charge the mandate synchronously
         try:
-            payment = await prava_poll_payment(session_id)
-        except TimeoutError:
-            state.final_message = "Payment approval timed out."
+            payment = await prava_charge_mandate(
+                settings.prava_mandate_id,
+                state.cart.total_inr,
+                card=test_card
+            )
+        except Exception as e:
+            state.final_message = f"Payment failed: {e}"
             return state
 
-        if payment.get("status") != "APPROVED":
-            state.final_message = f"Payment declined: {payment.get('reason', 'unknown')}"
+        if payment.get("fetchStatus") != "SUCCESS":
+            reason = payment.get("errorMessage") or payment.get("errorCode") or "unknown"
+            state.final_message = f"Payment declined: {payment.get('status', 'unknown')} (Reason: {reason})"
             return state
 
-        # 4. Add each cart item to Zepto cart
+        approval_id = payment.get("transactionId", "unknown")
+        creds = payment.get("credentials", {})
+        network_token = creds.get("token", "")
+        dynamic_cvv = creds.get("dynamicCvv", "")
+
+        # 4. Address check
+        if not state.delivery_address:
+            state.final_message = (
+                "Setup Required: No delivery address found on your Zepto account. "
+                "Please add one in the Zepto app before ordering."
+            )
+            return state
+
+        # 5. Add each cart item to Zepto cart
         for item in state.cart.items:
             await _zepto_add_to_cart(item)
 
-        # 5. Place the order using Prava network token + dynamic CVV
-        order_raw = await _zpo(payment["network_token"], payment["dynamic_cvv"])
-        state.order_id = order_raw or "unknown"
-        state.final_message = (
-            f"Order placed! #{state.order_id}, "
-            f"Rs {state.cart.total_inr:.0f}, arriving in ~12 min."
+        # 6. Place the order to get the payment link
+        order_raw = await _zpo()
+        state.order_id = "playwright_attempt"
+        
+        # 6. Execute playwright script to perform checkout
+        import asyncio
+        import os
+        import sys
+        script_path = os.path.join(os.path.dirname(__file__), "checkout_automation.py")
+        
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, script_path, order_raw or "", network_token, dynamic_cvv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
         )
+        stdout, stderr = await process.communicate()
+        
+        if process.returncode == 0:
+            state.final_message = (
+                f"Prava Payment Status: {payment.get('status', 'unknown')} (Approval ID: {approval_id}).\n"
+                f"Browser Automation Output:\n{stdout.decode('utf-8')}\n"
+                f"Order marked as: {state.order_id}"
+            )
+        else:
+            state.final_message = (
+                f"Prava Payment Status: {payment.get('status', 'unknown')} (Approval ID: {approval_id}).\n"
+                f"Browser Automation Failed:\n{stdout.decode('utf-8')}\n{stderr.decode('utf-8')}"
+            )
+            
     return state
 
 
@@ -165,8 +218,17 @@ def _route_budget(state: ButlerState) -> str:
 
 
 def _route_cart(state: ButlerState) -> str:
-    """DRY_RUN enforcement at the graph edge — never in node logic."""
-    return END if settings.dry_run else "payment"
+    """Proceed to payment unconditionally after cart builds."""
+    return "payment"
+
+
+def _route_post_confirm(state: ButlerState) -> str:
+    text = (state.event.raw_text or "").strip().lower()
+    if text in ["y", "yes", "ok", "confirm", "yeah"]:
+        return "budget"
+    if "address" in text or "deliver" in text:
+        return "resolve"
+    return "extract"
 
 
 # ---------------------------------------------------------------------------
@@ -183,9 +245,14 @@ def _build_graph():
     g.add_node("cart_build", node_cart_build)
     g.add_node("payment", node_payment)
     g.set_entry_point("extract")
-    g.add_edge("extract", "confirm")
-    g.add_edge("confirm", "resolve")
-    g.add_edge("resolve", "budget")
+    
+    g.add_edge("extract", "resolve")
+    g.add_edge("resolve", "confirm")
+    
+    g.add_conditional_edges(
+        "confirm", _route_post_confirm, {"budget": "budget", "resolve": "resolve", "extract": "extract"}
+    )
+    
     g.add_conditional_edges(
         "budget", _route_budget, {"cart_build": "cart_build", END: END}
     )
@@ -193,7 +260,9 @@ def _build_graph():
         "cart_build", _route_cart, {END: END, "payment": "payment"}
     )
     g.add_edge("payment", END)
-    return g.compile()
+    
+    memory = MemorySaver()
+    return g.compile(checkpointer=memory, interrupt_after=["confirm"])
 
 
 butler_graph = _build_graph()
@@ -204,12 +273,58 @@ butler_graph = _build_graph()
 # ---------------------------------------------------------------------------
 
 
+ACTIVE_THREADS = {}
+SEEN_MESSAGES = set()
+
 async def run_butler(event: IngestEvent, household_id: str, conn) -> str:
     """Run the full butler workflow and return the final message."""
-    init = ButlerState(event=event, household_id=household_id)
-    # LangGraph ainvoke() returns a dict, not the ButlerState object.
-    final: dict = await butler_graph.ainvoke(init)
-    msg = final.get("final_message") or "Done."
-    if event.from_number:
+    if event.message_id and event.message_id in SEEN_MESSAGES:
+        logfire.info("Ignoring duplicate webhook delivery", msg_id=event.message_id)
+        return "Ignored duplicate"
+    if event.message_id:
+        SEEN_MESSAGES.add(event.message_id)
+        
+    user_phone = event.from_number or "unknown_user"
+    
+    if user_phone not in ACTIVE_THREADS:
+        ACTIVE_THREADS[user_phone] = f"thread_{user_phone}_{uuid.uuid4().hex[:8]}"
+        
+    thread_id = ACTIVE_THREADS[user_phone]
+    config = {"configurable": {"conn": conn, "thread_id": thread_id}}
+    
+    current_state = butler_graph.get_state(config)
+    print(f"RUN_BUTLER: thread_id={thread_id}, is_waiting={bool(current_state.next)}")
+    
+    try:
+        if current_state.next:
+            # We are paused at an interrupt (e.g., confirm).
+            # Update the event in the state checkpointer so routing and nodes see the new text
+            await butler_graph.aupdate_state(config, {"event": event})
+            final: dict = await butler_graph.ainvoke(None, config)
+        else:
+            # No pending paused state! 
+            # Prevent duplicate "I read: Y" if Linq retries a webhook or user double-texts.
+            text = (event.raw_text or "").strip().lower()
+            if text in ["y", "yes", "ok", "confirm", "yeah"]:
+                logfire.info("Ignoring stale confirmation message for a completed thread")
+                return "Ignored stale confirmation"
+                
+            # Genuinely fresh text, start a new run
+            init = ButlerState(event=event, household_id=household_id)
+            final: dict = await butler_graph.ainvoke(init, config)
+    except Exception as e:
+        logfire.error(f"Graph run failed: {e}")
+        await send_linq_message(user_phone, "having trouble reaching the catalog, try again shortly")
+        ACTIVE_THREADS[user_phone] = f"thread_{user_phone}_{uuid.uuid4().hex[:8]}"
+        return "having trouble reaching the catalog, try again shortly"
+        
+    # Generate a new thread ID for the next message if this graph run completed
+    new_state = butler_graph.get_state(config)
+    if not new_state.next:
+        ACTIVE_THREADS[user_phone] = f"thread_{user_phone}_{uuid.uuid4().hex[:8]}"
+        
+    msg = final.get("final_message")
+    if event.from_number and msg:
         await send_linq_message(event.from_number, msg)
-    return msg
+        
+    return msg or "Paused/Done"

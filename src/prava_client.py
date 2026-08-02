@@ -1,4 +1,4 @@
-﻿"""Prava payment session client (sandbox-safe REST implementation).
+"""Prava payment session client (sandbox-safe REST implementation).
 
 PRAVA_ENV must be "sandbox" during all development.
 Production keys are only activated with deliberate intent — NOT here.
@@ -68,3 +68,19 @@ async def prava_poll_payment(session_id: str, timeout_sec: int = 300) -> dict:
                     return data
             await asyncio.sleep(5)
     raise TimeoutError("Payment polling timed out")
+
+
+async def prava_charge_mandate(mandate_id: str, amount_inr: float, card: dict | None = None) -> dict:
+    """Charge an existing mandate, optionally providing card details for AFA."""
+    async with httpx.AsyncClient() as client:
+        payload = {"amount": str(int(amount_inr)), "currency": "INR"}
+        if card:
+            payload["card"] = card
+            
+        resp = await client.post(
+            f"{_base()}/mandates/{mandate_id}/charge",
+            headers={"Authorization": f"Bearer {settings.prava_secret_key}"},
+            json=payload,
+        )
+        resp.raise_for_status()
+        return resp.json()

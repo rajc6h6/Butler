@@ -1,20 +1,26 @@
 import asyncpg
-from openai import AsyncOpenAI
+from google import genai
 
 from src.config import settings
 from src.models import OrderRecord, ResolvedItem
 
-_oai = AsyncOpenAI(api_key=settings.openai_api_key)
+_gemini_client: genai.Client | None = None
 
-
-# TODO: verify real embeddings once OPENAI_API_KEY lands
 async def _embed(text: str) -> list[float]:
-    resp = await _oai.embeddings.create(model="text-embedding-3-small", input=text)
-    return resp.data[0].embedding
+    global _gemini_client
+    if not settings.gemini_api_key:
+        raise RuntimeError("GEMINI_API_KEY is required for preference embeddings")
+    if _gemini_client is None:
+        _gemini_client = genai.Client(api_key=settings.gemini_api_key)
+    resp = await _gemini_client.aio.models.embed_content(
+        model="gemini-embedding-001", contents=text
+    )
+    return resp.embeddings[0].values
 
 
 async def get_db() -> asyncpg.Connection:
-    conn = await asyncpg.connect(settings.database_url)
+    dsn = settings.database_url.replace("postgresql+asyncpg://", "postgresql://")
+    conn = await asyncpg.connect(dsn)
     await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
     return conn
 

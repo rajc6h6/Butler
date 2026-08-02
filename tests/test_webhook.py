@@ -62,5 +62,5 @@ async def test_send_linq_message():
     await send_linq_message("+919876543210", "Hello from butler")
     assert respx.calls.call_count == 1
     sent_body = json.loads(respx.calls[0].request.content)
-    assert sent_body["to"] == "+919876543210"
-    assert sent_body["parts"][0]["text"] == "Hello from butler"
+    assert sent_body["to"] == ["+919876543210"]
+    assert sent_body["message"]["parts"][0]["value"] == "Hello from butler"

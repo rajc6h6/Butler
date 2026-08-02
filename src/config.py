@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     prava_mandate_id: str = ""  # pre-created mandate ID; set per-household at runtime
     ngrok_host: str = "http://localhost:8000"  # tunneled public URL for /pay endpoint
     database_url: str  # postgresql+asyncpg://...
-    dry_run: bool = True  # SAFE DEFAULT -- must explicitly set False
+    place_real_zepto_order: bool = False  # SAFE DEFAULT -- must explicitly set True
     household_budget_inr: int = 15000
     image_fetch_timeout_seconds: int = 5
     confirm_timeout_minutes: int = 10

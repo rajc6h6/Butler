@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS household_preferences (
     id SERIAL PRIMARY KEY,
     household_id TEXT NOT NULL,
     raw_name TEXT NOT NULL,
-    embedding vector(1536),
+    embedding vector(3072),
     sku_id TEXT NOT NULL,
     name TEXT NOT NULL,
     brand TEXT NOT NULL,
@@ -14,9 +14,7 @@ CREATE TABLE IF NOT EXISTS household_preferences (
     UNIQUE(household_id, raw_name)
 );
 
-CREATE INDEX IF NOT EXISTS idx_pref_embedding
-    ON household_preferences USING ivfflat (embedding vector_cosine_ops)
-    WITH (lists = 10);
+
 
 CREATE TABLE IF NOT EXISTS orders (
     id SERIAL PRIMARY KEY,
@@ -28,4 +26,4 @@ CREATE TABLE IF NOT EXISTS orders (
 );
 
 CREATE INDEX IF NOT EXISTS idx_orders_household_month
-    ON orders (household_id, date_trunc('month', placed_at));
+    ON orders (household_id, date_trunc('month', placed_at AT TIME ZONE 'UTC'));

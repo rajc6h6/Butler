@@ -1,13 +1,11 @@
 import base64
 import json
 
+import httpx
 import logfire
-from openai import AsyncOpenAI
 
 from src.config import settings
 from src.models import IngestEvent, ParsedItem, ParsedList
-
-_oai = AsyncOpenAI(api_key=settings.openai_api_key)
 
 _SYSTEM_PROMPT = """You extract grocery items from a handwritten list photo or text.
 The list may be in Hindi, Hinglish, or English. Items use shorthand, local names, abbreviations.
@@ -18,59 +16,46 @@ Return ONLY JSON: {"items": [{"raw_name": str, "qty": number, "unit": str, "conf
 Units must be: kg, g, L, ml, pcs, dozen, packet. Default qty=1 unit=pcs if unspecified."""
 
 
-async def _call_gpt4o_vision(image_bytes: bytes) -> list[dict]:
+from src.gemini_client import gemini_generate_json
+
+
+async def _call_gemini_vision(image_bytes: bytes) -> list[dict]:
     b64 = base64.b64encode(image_bytes).decode()
-    resp = await _oai.chat.completions.create(
-        model="gpt-4o",
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:image/jpeg;base64,{b64}",
-                            "detail": "high",
-                        },
-                    },
-                    {
-                        "type": "text",
-                        "text": 'Extract the grocery list. Return {"items": [...]}',
-                    },
-                ],
-            },
-        ],
+    data = await gemini_generate_json(
+        [
+            {"text": _SYSTEM_PROMPT + '\n\nExtract the grocery list. Return {"items": [...]}.'},
+            {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
+        ]
     )
-    return json.loads(resp.choices[0].message.content)["items"]
+    return data["items"]
 
 
-async def _call_gpt4o_text(text: str) -> list[dict]:
-    resp = await _oai.chat.completions.create(
-        model="gpt-4o",
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": f'Extract from: """{text}"""\nReturn {{"items": [...]}}',
-            },
-        ],
+async def _call_gemini_text(text: str, context: str = "") -> list[dict]:
+    prompt = _SYSTEM_PROMPT
+    if context:
+        prompt += f"\n\nContext (Original Cart):\n{context}\n\nUpdate the cart based on the user's correction. Return the FULL updated cart."
+        
+    data = await gemini_generate_json(
+        [{"text": (prompt + f'\n\nExtract from: """{text}"""\nReturn {{"items": [...]}}.')}]
     )
-    return json.loads(resp.choices[0].message.content)["items"]
+    return data["items"]
 
 
-async def extract(event: IngestEvent) -> ParsedList:
+async def extract(event: IngestEvent, previous_parsed: ParsedList | None = None) -> ParsedList:
     with logfire.span("node.extract", modality=event.modality):
+        context = ""
+        if previous_parsed:
+            context = "\n".join([f"- {it.qty} {it.unit} {it.raw_name}" for it in previous_parsed.items])
+            
         if event.modality == "photo":
             if not event.raw_bytes:
                 raise ValueError("Cannot extract from photo: empty bytes")
-            raw = await _call_gpt4o_vision(event.raw_bytes)
+            raw = await _call_gemini_vision(event.raw_bytes)
         elif event.modality in ("text", "voice"):
-            raw = await _call_gpt4o_text(event.raw_text or "")
+            raw = await _call_gemini_text(event.raw_text or "", context)
         else:
             raise ValueError(f"Unknown modality: {event.modality}")
+
         items = [
             ParsedItem(
                 raw_name=it["raw_name"],
